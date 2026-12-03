@@ -190,10 +190,15 @@ func parseCpuSet(cpuset string) ([]string, error) {
 	return cpus, nil
 }
 
-func collectLivePids(rootPath string) []int {
+// userTaskProcs matches the cgroup.procs files of a Slurm job's tasks. slurmstepd puts
+// itself (root) in step_*/slurm and the processes it starts for the job in
+// step_*/user/task_*, so only the latter tell who owns the job.
+var userTaskProcs = regexp.MustCompile(`/user/task_[^/]+(/.*)?/cgroup\.procs$`)
+
+func collectTaskPids(rootPath string) []int {
 	var pids []int
 	_ = filepath.Walk(rootPath, func(p string, info os.FileInfo, err error) error {
-		if err != nil || info.IsDir() || filepath.Base(p) != "cgroup.procs" {
+		if err != nil || info.IsDir() || !userTaskProcs.MatchString(p) {
 			return nil
 		}
 		data, rerr := os.ReadFile(p)
@@ -201,9 +206,6 @@ func collectLivePids(rootPath string) []int {
 			return nil
 		}
 		for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
-			if line == "" {
-				continue
-			}
 			if pid, perr := strconv.Atoi(line); perr == nil {
 				pids = append(pids, pid)
 			}
@@ -213,35 +215,30 @@ func collectLivePids(rootPath string) []int {
 	return pids
 }
 
+// resolveUidFromCgroupTree returns the uid that owns most of the job's task processes.
+// It reads only the owner of /proc/<pid>, which needs no privileges.
 func resolveUidFromCgroupTree(rootPath string, logger log.Logger) (int, error) {
-	pids := collectLivePids(rootPath)
-	if len(pids) == 0 {
-		return -1, fmt.Errorf("no live pid found under %s", rootPath)
-	}
-	fallbackUid := -1
-	for _, pid := range pids {
-		fi, serr := os.Stat(fmt.Sprintf("/proc/%d", pid))
-		if serr != nil {
+	counts := map[int]int{}
+	best, bestCount := -1, 0
+	for _, pid := range collectTaskPids(rootPath) {
+		fi, err := os.Stat(fmt.Sprintf("/proc/%d", pid))
+		if err != nil {
 			continue
 		}
 		st, ok := fi.Sys().(*syscall.Stat_t)
 		if !ok {
 			continue
 		}
-		fallbackUid = int(st.Uid)
-		exe, eerr := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid))
-		if eerr != nil {
-			continue
-		}
-		base := filepath.Base(exe)
-		if base != "sleep" && base != "slurmstepd" {
-			return fallbackUid, nil
+		uid := int(st.Uid)
+		counts[uid]++
+		if counts[uid] > bestCount {
+			best, bestCount = uid, counts[uid]
 		}
 	}
-	if fallbackUid >= 0 {
-		return fallbackUid, nil
+	if best < 0 {
+		return -1, fmt.Errorf("no task process under %s", rootPath)
 	}
-	return -1, fmt.Errorf("no resolvable pid under %s", rootPath)
+	return best, nil
 }
 
 func resolveUsername(metric *CgroupMetric, logger log.Logger) {
@@ -596,7 +593,7 @@ func (e *Exporter) Collect(ch chan<- prometheus.Metric) {
 		}
 		if m.step == "" && m.task == "" {
 			ch <- prometheus.MustNewConstMetric(e.uid, prometheus.GaugeValue, float64(m.uid), m.jobid)
-			if *collectUsername {
+			if *collectUsername && m.uid >= 0 {
 				ch <- prometheus.MustNewConstMetric(e.info, prometheus.GaugeValue, 1, m.jobid, strconv.Itoa(m.uid), m.username)
 			}
 		}
