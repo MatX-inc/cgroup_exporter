@@ -14,11 +14,13 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/user"
 	"path/filepath"
 	"reflect"
@@ -27,6 +29,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/alecthomas/kingpin/v2"
 	"github.com/containerd/cgroups/v3/cgroup1"
@@ -241,16 +244,41 @@ func resolveUidFromCgroupTree(rootPath string, logger log.Logger) (int, error) {
 	return best, nil
 }
 
+// usernames caches resolved uid -> username; failed lookups are retried next scrape.
+var usernames sync.Map
+
+// lookupUsername resolves a uid through NSS. A static build's os/user reads only
+// /etc/passwd, which lacks directory users (LDAP, SSSD, OS Login), so it asks getent.
+func lookupUsername(uid int) (string, error) {
+	if name, ok := usernames.Load(uid); ok {
+		return name.(string), nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	name := ""
+	out, err := exec.CommandContext(ctx, "getent", "passwd", strconv.Itoa(uid)).Output()
+	if err == nil {
+		name, _, _ = strings.Cut(string(out), ":")
+	} else if u, uerr := user.LookupId(strconv.Itoa(uid)); uerr == nil {
+		name, err = u.Username, nil
+	}
+	if name == "" {
+		return "", fmt.Errorf("uid %d not found: %v", uid, err)
+	}
+	usernames.Store(uid, name)
+	return name, nil
+}
+
 func resolveUsername(metric *CgroupMetric, logger log.Logger) {
 	if metric.uid < 0 {
 		return
 	}
-	u, err := user.LookupId(strconv.Itoa(metric.uid))
+	name, err := lookupUsername(metric.uid)
 	if err != nil {
 		level.Debug(logger).Log("msg", "Could not resolve username for uid", "uid", metric.uid, "err", err)
 		return
 	}
-	metric.username = u.Username
+	metric.username = name
 }
 
 func getInfoV1(name string, metric *CgroupMetric, logger log.Logger) {
