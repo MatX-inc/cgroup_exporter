@@ -14,11 +14,13 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/user"
 	"path/filepath"
 	"reflect"
@@ -27,6 +29,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/alecthomas/kingpin/v2"
 	"github.com/containerd/cgroups/v3/cgroup1"
@@ -190,10 +193,15 @@ func parseCpuSet(cpuset string) ([]string, error) {
 	return cpus, nil
 }
 
-func collectLivePids(rootPath string) []int {
+// userTaskProcs matches the cgroup.procs files of a Slurm job's tasks. slurmstepd puts
+// itself (root) in step_*/slurm and the processes it starts for the job in
+// step_*/user/task_*, so only the latter tell who owns the job.
+var userTaskProcs = regexp.MustCompile(`/user/task_[^/]+(/.*)?/cgroup\.procs$`)
+
+func collectTaskPids(rootPath string) []int {
 	var pids []int
 	_ = filepath.Walk(rootPath, func(p string, info os.FileInfo, err error) error {
-		if err != nil || info.IsDir() || filepath.Base(p) != "cgroup.procs" {
+		if err != nil || info.IsDir() || !userTaskProcs.MatchString(p) {
 			return nil
 		}
 		data, rerr := os.ReadFile(p)
@@ -201,9 +209,6 @@ func collectLivePids(rootPath string) []int {
 			return nil
 		}
 		for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
-			if line == "" {
-				continue
-			}
 			if pid, perr := strconv.Atoi(line); perr == nil {
 				pids = append(pids, pid)
 			}
@@ -213,47 +218,67 @@ func collectLivePids(rootPath string) []int {
 	return pids
 }
 
+// resolveUidFromCgroupTree returns the uid that owns most of the job's task processes.
+// It reads only the owner of /proc/<pid>, which needs no privileges.
 func resolveUidFromCgroupTree(rootPath string, logger log.Logger) (int, error) {
-	pids := collectLivePids(rootPath)
-	if len(pids) == 0 {
-		return -1, fmt.Errorf("no live pid found under %s", rootPath)
-	}
-	fallbackUid := -1
-	for _, pid := range pids {
-		fi, serr := os.Stat(fmt.Sprintf("/proc/%d", pid))
-		if serr != nil {
+	counts := map[int]int{}
+	best, bestCount := -1, 0
+	for _, pid := range collectTaskPids(rootPath) {
+		fi, err := os.Stat(fmt.Sprintf("/proc/%d", pid))
+		if err != nil {
 			continue
 		}
 		st, ok := fi.Sys().(*syscall.Stat_t)
 		if !ok {
 			continue
 		}
-		fallbackUid = int(st.Uid)
-		exe, eerr := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid))
-		if eerr != nil {
-			continue
-		}
-		base := filepath.Base(exe)
-		if base != "sleep" && base != "slurmstepd" {
-			return fallbackUid, nil
+		uid := int(st.Uid)
+		counts[uid]++
+		if counts[uid] > bestCount {
+			best, bestCount = uid, counts[uid]
 		}
 	}
-	if fallbackUid >= 0 {
-		return fallbackUid, nil
+	if best < 0 {
+		return -1, fmt.Errorf("no task process under %s", rootPath)
 	}
-	return -1, fmt.Errorf("no resolvable pid under %s", rootPath)
+	return best, nil
+}
+
+// usernames caches resolved uid -> username; failed lookups are retried next scrape.
+var usernames sync.Map
+
+// lookupUsername resolves a uid through NSS. A static build's os/user reads only
+// /etc/passwd, which lacks directory users (LDAP, SSSD, OS Login), so it asks getent.
+func lookupUsername(uid int) (string, error) {
+	if name, ok := usernames.Load(uid); ok {
+		return name.(string), nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	name := ""
+	out, err := exec.CommandContext(ctx, "getent", "passwd", strconv.Itoa(uid)).Output()
+	if err == nil {
+		name, _, _ = strings.Cut(string(out), ":")
+	} else if u, uerr := user.LookupId(strconv.Itoa(uid)); uerr == nil {
+		name, err = u.Username, nil
+	}
+	if name == "" {
+		return "", fmt.Errorf("uid %d not found: %v", uid, err)
+	}
+	usernames.Store(uid, name)
+	return name, nil
 }
 
 func resolveUsername(metric *CgroupMetric, logger log.Logger) {
 	if metric.uid < 0 {
 		return
 	}
-	u, err := user.LookupId(strconv.Itoa(metric.uid))
+	name, err := lookupUsername(metric.uid)
 	if err != nil {
 		level.Debug(logger).Log("msg", "Could not resolve username for uid", "uid", metric.uid, "err", err)
 		return
 	}
-	metric.username = u.Username
+	metric.username = name
 }
 
 func getInfoV1(name string, metric *CgroupMetric, logger log.Logger) {
@@ -596,7 +621,7 @@ func (e *Exporter) Collect(ch chan<- prometheus.Metric) {
 		}
 		if m.step == "" && m.task == "" {
 			ch <- prometheus.MustNewConstMetric(e.uid, prometheus.GaugeValue, float64(m.uid), m.jobid)
-			if *collectUsername {
+			if *collectUsername && m.uid >= 0 {
 				ch <- prometheus.MustNewConstMetric(e.info, prometheus.GaugeValue, 1, m.jobid, strconv.Itoa(m.uid), m.username)
 			}
 		}
